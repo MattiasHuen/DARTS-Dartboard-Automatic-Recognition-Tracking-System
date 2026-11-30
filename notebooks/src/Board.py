@@ -32,12 +32,64 @@ class DartBoard:
         self.field_map = None
 
     def update_frame(self, frame):
-        """ Update frame"""
+        """
+        Update frame.
+
+        Once the fields are found, the frame is first moved so that the board lies exactly
+        where it was during calibration. Returns the frame that is used from here on.
+        """
         if frame is None or frame.size == 0:
             raise ValueError("Invalid Frame Provided")
 
+        if self.fields_detected:
+            frame = self._align(frame)
+
         self.frame = frame
         self.frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return frame
+
+    def _prepare_alignment(self, margin=30):
+        """Picks corner points on the board that can be followed from frame to frame."""
+        x, y, w, h = self.board_rect
+        x1, y1 = max(x - margin, 0), max(y - margin, 0)
+        self.align_box = (x1, y1, x + w + margin, y + h + margin)
+        self.align_gray = self.frame_gray[y1:y + h + margin, x1:x + w + margin].copy()
+
+        mask = ellipse_mask(self.frame_gray.shape, self.outer_ellipse)
+        mask = mask[y1:y + h + margin, x1:x + w + margin]
+        self.align_points = cv2.goodFeaturesToTrack(self.align_gray, 200, 0.02, 8, mask=mask)
+        self.movement = np.eye(2, 3)
+
+    def _align(self, frame, max_shift=15, min_agreement=0.6):
+        """
+        Undoes small movements of the board (it shakes and shifts when a dart hits it).
+
+        The corner points are found again with optical flow, and RANSAC fits the shift,
+        rotation and scale that most of them agree on. If too few agree (for example
+        because someone is standing in front of the board), the last movement is kept.
+        """
+        x1, y1, x2, y2 = self.align_box
+        gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        found, status, _ = cv2.calcOpticalFlowPyrLK(
+            self.align_gray, gray, self.align_points, None, winSize=(21, 21), maxLevel=3)
+
+        ok = status.ravel() == 1
+        if ok.sum() >= 10:
+            offset = np.array([x1, y1], np.float32)
+            movement, inliers = cv2.estimateAffinePartial2D(
+                self.align_points[ok] + offset, found[ok] + offset,
+                method=cv2.RANSAC, ransacReprojThreshold=1.5)
+
+            if movement is not None and inliers.sum() >= min_agreement * len(self.align_points):
+                centre = np.array([(x1 + x2) / 2, (y1 + y2) / 2, 1])
+                if np.linalg.norm(movement @ centre - centre[:2]) <= max_shift:
+                    self.movement = movement
+
+        # WARP_INVERSE_MAP: fetch each pixel from where the board is now
+        height, width = frame.shape[:2]
+        return cv2.warpAffine(frame, self.movement, (width, height),
+                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REPLICATE)
 
     def calibrate(self, frame):
         """ Calibrate from frame """
@@ -67,6 +119,7 @@ class DartBoard:
 
             self.fields_detected = True
             self._prepare_board_crop()
+            self._prepare_alignment()
 
         return True
 
@@ -105,7 +158,7 @@ class DartBoard:
 
         return np.degrees(theta)
 
-    def detect_dart(self, before, tip_extension=5):
+    def detect_dart(self, before, tip_extension=1):
         """Locate a newly landed blue dart and score its estimated tip.
 
         `before` must be a FULL-SIZE frame from before this throw.
@@ -114,9 +167,11 @@ class DartBoard:
         if not self.fields_detected:
             raise ValueError("Detect the scoring fields first")
 
-        # Allow shaft and white flights to extend slightly past the board boundary.
+        # Allow the shaft and flights to extend past the board boundary. The same amount is
+        # added to both axes: seen from the side the board gets narrow, but the darts do not.
         center, (width, height), angle = self.outer_ellipse
-        padded_ellipse = (center, (width * 1.25, height * 1.25), angle)
+        padding = 0.25 * max(width, height)
+        padded_ellipse = (center, (width + padding, height + padding), angle)
         mask = ellipse_mask(self.frame.shape, padded_ellipse)
 
         result = find_dart(before, self.frame, mask, tip_extension=tip_extension)

@@ -141,6 +141,54 @@ def unroll_board(image, ellipse, bullseye, scales, radians: bool = False):
 
     return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR), map_x, map_y
 
+def board_homography(ellipse, bullseye):
+    """
+    Returns the homography (3x3 matrix) from a flat dartboard to the image.
+
+    On the flat board the ellipse is the unit circle and the bullseye is (0, 0).
+    A circle seen from an angle becomes an ellipse, but its centre does NOT end up in the
+    centre of that ellipse. The ellipse and the bullseye together give the perspective.
+    """
+    (ex, ey), (width, height), angle = ellipse
+    a = np.radians(angle)
+    rotate = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+
+    # 1. Stretch: unit circle -> ellipse (on its own this is a view without perspective)
+    stretch = rotate @ np.diag([width / 2, height / 2]) @ rotate.T
+    affine = np.eye(3)
+    affine[:2, :2], affine[:2, 2] = stretch, (ex, ey)
+
+    # 2. Perspective: keeps the unit circle, but moves (0, 0) to where the bullseye is
+    cx, cy = np.linalg.solve(stretch, [bullseye[0] - ex, bullseye[1] - ey])
+    r = np.hypot(cx, cy)
+    c, d = (cx / r, cy / r) if r > 0 else (1.0, 0.0)
+    turn = np.array([[c, -d, 0], [d, c, 0], [0, 0, 1]])
+    shift = np.array([[1, 0, r], [0, np.sqrt(1 - r**2), 0], [r, 0, 1]])
+
+    return affine @ turn @ shift @ turn.T
+
+
+def board_points(rows, fractions):
+    """Returns flat board (x, y) positions. Row 0 is 9 degrees to the left of straight up."""
+    t = np.radians(np.asarray(rows) * 360 / N_ROWS - 9) - np.pi / 2
+    return np.stack([fractions * np.cos(t), fractions * np.sin(t)], axis=-1)
+
+
+def unroll_homography(image, homography, reach=1.0):
+    """
+    Like unroll_board, but with the full perspective (homography).
+
+    Each row is one direction from the bullseye, and the columns go from
+    the bullseye (0.0) to `reach` (1.0 is the inner ellipse).
+    """
+    rows, fractions = np.meshgrid(np.arange(N_ROWS), np.linspace(0, reach, N_COLUMNS), indexing="ij")
+    points = board_points(rows, fractions).reshape(-1, 1, 2)
+    mapped = cv2.perspectiveTransform(points, homography).reshape(N_ROWS, N_COLUMNS, 2).astype(np.float32)
+    map_x, map_y = mapped[..., 0], mapped[..., 1]
+
+    return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR), map_x, map_y
+
+
 def to_unit_circle(points, ellipse):
     """Moves, rotates and stretches the points so that `ellipse` becomes the unit circle."""
     (ex, ey), (width, height), angle = ellipse

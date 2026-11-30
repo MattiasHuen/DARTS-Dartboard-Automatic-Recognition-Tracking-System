@@ -9,26 +9,14 @@ def calculate_difference(
     mean_change_threshold: float = 4,
     pixel_threshold: int = 30
 ):
-    """Calculate image differences and detect significant changes."""
-    hsv_ref = cv2.cvtColor(reference, cv2.COLOR_BGR2HSV)
-    hsv_new = cv2.cvtColor(new, cv2.COLOR_BGR2HSV)
+    """
+    Measures how much NEW blue there is compared with the reference image.
 
-    # Blue color range (adjust for your dart)
-    lower_blue = np.array([95, 80, 50])
-    upper_blue = np.array([135, 255, 255])
-
-    mask_ref = cv2.inRange(hsv_ref, lower_blue, upper_blue)
-    mask_new = cv2.inRange(hsv_new, lower_blue, upper_blue)
-
-    difference_blue = cv2.absdiff(mask_ref, mask_new)
-    # gray_difference = cv2.cvtColor(
-    #         difference, cv2.COLOR_BGR2GRAY
-    #     )
-    
-    # # difference = cv2.absdiff(reference, new)
-    # gray_difference = cv2.cvtColor(
-    #     difference, cv2.COLOR_BGR2GRAY
-    # )
+    Only pixels that are blue now AND have changed colour count (the same rule as in
+    find_dart). This stays at about 0 until a dart lands, also for dark darts in shadow.
+    """
+    new_blue = cv2.bitwise_and(blue_mask(new), colour_change(reference, new))
+    difference_blue = clean_mask(new_blue)
 
     mean_difference = float(np.mean(difference_blue))
     max_pixel_difference = int(np.max(difference_blue))
@@ -63,8 +51,10 @@ def calculate_difference(
 #      close to it (the thin shaft often breaks where it crosses the wires).
 #   3. Thin the dart to a one pixel wide line (skeleton).
 #   4. The back is the thickest point of the dart (the middle of the flights).
-#      The tip is the skeleton end furthest away from it.
-# calculate_difference() above (used for throw detection) is not changed.
+#   5. The shaft is the longest straight part of the skeleton (found with RANSAC).
+#      The tip is the end of that line. Noise next to the dart is not on the line,
+#      so it cannot be mistaken for the tip.
+# calculate_difference() above (used for throw detection) uses the same step 1.
 
 BLUE_HUE = (90, 135)     # blue is around 120 in OpenCV (hue 0-179)
 MIN_SATURATION = 40      # loose: the colour-change test removes the board's own pixels
@@ -95,6 +85,17 @@ def colour_change(before, after, threshold=MIN_COLOUR_CHANGE):
     """Returns a mask (0/255) of the pixels where any colour channel changed more than 'threshold'."""
     difference = cv2.absdiff(before, after).max(axis=2)
     return (difference > threshold).astype(np.uint8) * 255
+
+
+def frame_movement(previous, new):
+    """
+    Returns how much changed between two frames in a row (0 = nothing moves).
+
+    Small changes (camera noise and video compression) are ignored, so unlike the
+    mean difference this is close to 0 when the board and the darts are still.
+    """
+    changed = cv2.morphologyEx(colour_change(previous, new), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return float(np.mean(changed))
 
 
 def clean_mask(mask, open_size=2, close_size=5):
@@ -156,15 +157,6 @@ def skeletonize(mask):
             return skeleton * 255
 
 
-def skeleton_ends(skeleton):
-    """Find skeleton pixels with exactly one active 8-connected neighbour."""
-    on = (skeleton > 0).astype(np.uint8)
-    neighbourhood = cv2.filter2D(on, -1, np.ones((3, 3)),
-                                  borderType=cv2.BORDER_CONSTANT)
-    ys, xs = np.nonzero((on == 1) & (neighbourhood == 2))
-    return np.column_stack([xs, ys])
-
-
 def thickest_point(mask):
     """
     Returns the (x, y) point deepest inside the mask (largest distance to the background).
@@ -173,6 +165,66 @@ def thickest_point(mask):
     distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
     y, x = np.unravel_index(np.argmax(distance), distance.shape)
     return np.array([x, y])
+
+
+def shaft_line(skeleton, dart, back, tolerance=1.5, tries=6000, max_gap=40):
+    """
+    Finds the straight line through the shaft of the dart (RANSAC).
+
+    Returns a point on the line and the painted end of the dart on that line,
+    or None if there is no line.
+    """
+    ys, xs = np.nonzero(skeleton)
+    points = np.column_stack([xs, ys]).astype(np.float64)
+
+    # 1. Lines through pairs of skeleton points (all pairs, or `tries` random ones)
+    i, j = np.triu_indices(len(points), 1)
+    if len(i) > tries:
+        chosen = np.random.default_rng(0).choice(len(i), tries, replace=False)
+        i, j = i[chosen], j[chosen]
+    lengths = np.linalg.norm(points[j] - points[i], axis=1)
+    i, j, lengths = i[lengths >= 5], j[lengths >= 5], lengths[lengths >= 5]
+    if len(i) == 0:
+        return None
+    directions = (points[j] - points[i]) / lengths[:, None]
+    normals = np.column_stack([-directions[:, 1], directions[:, 0]])
+
+    # 2. Count the points close to each line, separately on each side of the back. The shaft
+    #    is only on one side, while a line across the flights is split between both sides.
+    close = np.abs(points @ normals.T - np.sum(points[i] * normals, axis=1)) < tolerance
+    along = points @ directions.T - directions @ back
+    ahead = np.sum(close & (along > 0), axis=0)
+    behind = np.sum(close & (along < 0), axis=0)
+    best = int(np.argmax(np.maximum(ahead, behind)))
+
+    # 3. Fit the final line through the points that agree, pointing away from the back
+    sign = 1 if ahead[best] >= behind[best] else -1
+    agree = points[close[:, best] & (sign * along[:, best] > 0)]
+    vx, vy, x0, y0 = cv2.fitLine(agree.astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+    direction, start = np.array([vx, vy], float), np.array([x0, y0], float)
+    if direction @ directions[best] * sign < 0:
+        direction = -direction
+    normal = np.array([-direction[1], direction[0]])
+
+    # 4. Follow the skeleton along the line. Gaps up to `max_gap` are allowed, because
+    #    the thin part between the flights and the barrel is not always found.
+    position = (points - start) @ direction
+    on_line = (np.abs((points - start) @ normal) < tolerance + 0.5) & (position > (back - start) @ direction)
+    position = np.sort(position[on_line])
+    if len(position) == 0:
+        return None
+    gaps = np.flatnonzero(np.diff(position) > max_gap)
+    end = position[gaps[0]] if len(gaps) else position[-1]
+
+    # 5. Thinning makes the line a little too short, so continue to the edge of the dart
+    height, width = dart.shape
+    while True:
+        x, y = np.rint(start + (end + 0.5) * direction).astype(int)
+        if not (0 <= x < width and 0 <= y < height and dart[y, x]):
+            break
+        end += 0.5
+
+    return start, start + end * direction
 
 
 def extend_tip(tip, back, pixels):
@@ -185,7 +237,7 @@ def extend_tip(tip, back, pixels):
     return tip + pixels * direction
 
 
-def find_dart(before, after, board_mask, min_pixels=40, tip_extension=4):
+def find_dart(before, after, board_mask, min_pixels=40, tip_extension=1):
     """Detect a NEW blue dart in two full-size frames; return diagnostic masks and tip."""
     if before.shape != after.shape or board_mask.shape != after.shape[:2]:
         raise ValueError("before, after and board_mask must have the same image dimensions")
@@ -207,16 +259,16 @@ def find_dart(before, after, board_mask, min_pixels=40, tip_extension=4):
     x1, x2 = max(xs.min() - 1, 0), xs.max() + 2
     steps["skeleton"] = np.zeros_like(steps["dart"])
     steps["skeleton"][y1:y2, x1:x2] = skeletonize(steps["dart"][y1:y2, x1:x2])
-    steps["ends"] = skeleton_ends(steps["skeleton"])
-    if len(steps["ends"]) == 0:
+
+    # Back = middle of the flights, tip = the end of the straight line through the shaft
+    steps["back"] = thickest_point(steps["dart"])
+    line = shaft_line(steps["skeleton"], steps["dart"], steps["back"])
+    if line is None:
         steps["found"] = False
         return steps
 
-    # Back = middle of the flights, tip = the skeleton end furthest away from it
-    steps["back"] = thickest_point(steps["dart"])
-    distances = np.linalg.norm(steps["ends"] - steps["back"], axis=1)
-    steps["blue_end"] = steps["ends"][np.argmax(distances)]
-    steps["tip"] = extend_tip(steps["blue_end"], steps["back"], tip_extension)
+    start, steps["blue_end"] = line
+    steps["tip"] = extend_tip(steps["blue_end"], start, tip_extension)
     return steps
 
 
