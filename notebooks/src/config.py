@@ -1,5 +1,5 @@
-N_ANGLES = 720
-N_ROWS = 720           # one row per 0.5 degrees around the board
+N_ANGLES = 1000
+N_ROWS = 1000           # one row per 0.5 degrees around the board
 N_COLUMNS = 800        # columns from the bullseye (0.0) to the inner ring (1.0)
 N_SECTORS = 20
 ROWS_PER_SECTOR = N_ROWS // N_SECTORS

@@ -95,6 +95,15 @@ class DartBoard:
         
         return draw_fields(self.frame, self.fields, self.field_map)
 
+    def get_angle(self):
+        _, (width, height), _ = self.outer_ellipse
+
+        major = max(width, height)
+        minor = min(width, height)
+
+        theta = np.arccos(minor / major)
+
+        return np.degrees(theta)
 
     def detect_dart(self, before, tip_extension=5):
         """Locate a newly landed blue dart and score its estimated tip.
